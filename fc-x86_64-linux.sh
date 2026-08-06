@@ -3,9 +3,9 @@ set -eu
 
 # author: baimowen
 # date: 2026-07-22T00:56:47+08:00
-# dependencies: bash 4.0+, coreutils, ffmpeg, imagemagick/pdfoppm
+# dependencies: bash 4.0+, coreutils, ffmpeg, imagemagick/pdfoppm, fzf
 
-readonly LOGFILE="/tmp/converter.log"
+readonly LOGFILE="$(mktemp -p /tmp --suffix=log fc-$(date -Iseconds)_XXX)"
 [ ! -f "$LOGFILE" ] && { rm -f "$LOGFILE"; touch "$LOGFILE"; }
 
 readonly RED='\033[0;31m'
@@ -98,80 +98,70 @@ checkout_filename() {
     return 0
   fi
 
-  local new_file_name
-
-  if [[ "$file_name" =~ .*\(([0-9]+)\)$ ]]; then  # greddy match, inputxxx(1)
-    local file_name_without_num="${file_name%(*}"  # inputxxx
-    local count="${BASH_REMATCH[1]}"  # the first catpure group, 1
-    while true; do
-      ((count++))
-      new_file_name="${base_dir}/${file_name_without_num}(${count}).${file_ext}"  # inputxxx(2).mp4
-      if [ ! -f "$new_file_name" ]; then
-        output="$new_file_name"
-        break
-      fi
-    done
+  local base_name
+  local count
+  
+  if [[ "$file_name" =~ .*\(([0-9]+)\)$ ]]; then
+    base_name="${file_name%(*}"
+    count="${BASH_REMATCH[1]}"
+    ((count++))
   else
-    local count=1
-    while true; do
-      new_file_name="${base_dir}/${file_name}(${count}).${file_ext}"
-      if [ ! -f "$new_file_name" ]; then
-        output="$new_file_name"
-        break
-      fi
-      ((count++))
-    done
+    base_name="$file_name"
+    count=1
   fi
 
-  echo "$output"
+  while true; do
+    local new_file_name="${base_dir}/${base_name}(${count}).${file_ext}"
+    if [ ! -f "$new_file_name" ]; then
+      output="$new_file_name"
+      break
+    fi
+    ((count++))
+  done
+
+  printf "%s" "$output"
 }
 
 converter_file() {
   local mime_type=$(file -Lb --mime-type "$INPUT_FILE")
   local source_type=${mime_type##*/}
   local target_type="$FORMAT"
+
   if ! check_converter_support "$source_type" "$target_type"; then
     log_error "Not supported converter."
     show_help
     exit 1
   fi
-  case "$target_type" in
-    mp4)
-      log_info "Convertering format: $INPUT_FILE -> ${INPUT_FILE%.*}.$target_type"
-      if [[ "$source_type" =~ x-matroska|avi|mp4 ]]; then
-        local output_file=$(checkout_filename "$INPUT_FILE")
-        # ffmpeg -i "$INPUT_FILE" -c:v libx264 -crf 18 -c:a aac "${INPUT_FILE%.*}.${target_type}" 2>&1 | tee -a "$LOGFILE"  # usually used for converting from h265 to h264
-        ffmpeg -i "$INPUT_FILE" -c:v libx264 -crf 18 -c:a aac "$output_file" 2>&1 >"$LOGFILE"
-        # ffmpeg -i "$INPUT_FILE" -c copy "${INPUT_FILE%.*}.$target_type" 2>&1 >"$LOGFILE"  # for format conversion only, no re-encoding
-      elif [[ "$source_type" == "quicktime" ]]; then
-        ffmpeg -i "$INPUT_FILE" -c:v libx264 -c:a aac -movflags +faststart "${INPUT_FILE%.*}.$target_type" 2>&1 >"$LOGFILE"  # mov2mp4
-      fi
-      ;;
-    mp3)
-      log_info "Convertering format: $INPUT_FILE -> ${INPUT_FILE%.*}.$target_type"
-      if [[ "$source_type" == "flac" ]]; then
-        ffmpeg -i "$INPUT_FILE" -c:a libmp3lame -b:a 320k "${INPUT_FILE%.*}.$target_type" 2>&1 >"$LOGFILE"  # flac2mp3
-      elif [[ "$source_type" == "mp4" ]]; then
-        ffmpeg -i "$INPUT_FILE" -vn -c:a libmp3lame -b:a 192k "${INPUT_FILE%.*}.$target_type" 2>&1 >"$LOGFILE"  # mp42mp3
-      fi
-      ;;
-    jpg)
-      log_info "Convertering format: $INPUT_FILE -> ${INPUT_FILE%.*}.$target_type"
-      if [[ "$source_type" =~ png|webp ]]; then
-        ffmpeg -i "$INPUT_FILE" -q:v 2 "${INPUT_FILE%.*}.$target_type" 2>&1 >"$LOGFILE"
-      # elif [[ "$source_type" == "heic" ]]; then
-      #   convert "$INPUT_FILE" -quality 100 "${INPUT_FILE%.*}.$target_type" 2>&1 >"$LOGFILE"
-      elif [[ "$source_type" == "pdf" ]]; then
-        # use imagemagick
-        convert -density 300 "$INPUT_FILE" -append -quality 100 "${INPUT_FILE%.*}.$target_type" 2>&1 >"$LOGFILE"
-      fi
-      ;;
-    \?)
-      log_error "Not support converter."
-      show_help
-      exit 1
-      ;;
-  esac
+
+  log_info "Convertering format: $INPUT_FILE -> ${INPUT_FILE%.*}.$target_type"
+
+  local -A converter_params=(
+    [x-matroska:mp4]="-c:v libx264 -crf 18 -c:a aac"
+    [avi:mp4]="-c:v libx264 -crf 18 -c:a aac"
+    [mp4:mp4]="-c:v libx264 -crf 18 -c:a aac"
+    [quicktime:mp4]="-c:v libx264 -c:a aac -movflags +faststart"
+    [flac:mp3]="-c:a libmp3lame -b:a 320k"
+    [mp4:mp3]="-vn -c:a libmp3lame -b:a 192k"
+    [png:jpg]="-q:v 2"
+    [webp:jpg]="-q:v 2"
+    [pdf:jpg]="imagemagick"
+  )
+
+  local key="${source_type}:${target_type}"
+  local params="${converter_params[$key]}"
+
+  if [ -z "$params" ]; then
+    log_error "Not support converter."
+    show_help
+    exit 1
+  fi
+
+  # local output_file="${INPUT_FILE%.*}.$target_type"
+  local output_file=$(checkout_filename "${INPUT_FILE%.*}.$target_type")
+
+  [ "$params" = "imagemagick" ] && convert -density 300 "$INPUT_FILE" -append -quality 100 "$output_file" >"$LOGFILE" 2>&1 && return 0
+
+  ffmpeg -i "$INPUT_FILE" $params "$output_file" >"$LOGFILE" 2>&1
 }
 
 show_help() {
@@ -198,6 +188,7 @@ main() {
   parse_args "$@"
   checkout_ffmpeg
   converter_file
+  # fzf --style full \
 }
 
 main "$@"
